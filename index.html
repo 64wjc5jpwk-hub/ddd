@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 粒子手势控制系统</title>
+    <!-- 引入 Tailwind CSS CDN for quick styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <style>
+        /* 基础样式和全屏设置 */
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            font-family: 'Inter', sans-serif; 
+            background-color: #0d0d1a;
+            color: #ffffff;
+            touch-action: manipulation;
+        }
+        .render-container { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; }
+        /* Three.js Canvas (Z-index 1) */
+        #three-canvas { z-index: 1; position: absolute; }
+        /* Canvas 2D Overlay (Z-index 2) - 用于渲染高亮烟花 */
+        #canvas2d { z-index: 2; pointer-events: none; position: absolute; } 
+
+        .overlay { z-index: 10; pointer-events: none; }
+        .ui-panel { 
+            pointer-events: auto; /* 允许与面板交互 */
+            backdrop-filter: blur(8px);
+            background-color: rgba(13, 13, 26, 0.7);
+        }
+
+        /* Loading 样式 (隐藏，但保留结构以防旧版本代码干扰) */
+        #loading-mask { display: none !important; }
+
+        /* UI 文本样式 */
+        .main-title { font-size: 2rem; font-weight: 800; color: #ff69b4; }
+        .diagnostic-box { margin-top: 10px; font-size: 0.7rem; color: #ffeb3b; border: 1px solid #ffeb3b; padding: 4px; border-radius: 4px; }
+    </style>
+</head>
+<body onclick="handleTouchFallback()">
+
+    <!-- 渲染容器 -->
+    <div class="render-container">
+        <canvas id="three-canvas" class="w-full h-full"></canvas>
+        <canvas id="canvas2d" class="w-full h-full"></canvas>
+    </div>
+
+    <!-- UI 和控制面板 (位于右侧) -->
+    <div class="overlay fixed inset-0 p-4 flex flex-col items-end justify-between">
+        
+        <!-- 右侧控制面板 -->
+        <aside id="control-panel" class="ui-panel p-4 rounded-xl shadow-2xl space-y-4 w-72 mt-4">
+            <h2 class="text-lg font-bold text-pink-400 border-b border-pink-700/50 pb-2">粒子控制</h2>
+            
+            <!-- 颜色选择器 -->
+            <div>
+                <label for="color-picker" class="block text-sm font-medium mb-1">粒子颜色</label>
+                <div class="flex items-center space-x-2">
+                    <input type="color" id="color-picker" value="#ff69b4" class="w-8 h-8 rounded-full border-none p-0 cursor-pointer">
+                    <span id="color-hex" class="text-xs">#FF69B4</span>
+                </div>
+            </div>
+
+            <!-- 模型选择 -->
+            <div>
+                <label class="block text-sm font-medium mb-2">切换形态 (点击/握拳)</label>
+                <div id="model-select" class="space-y-2">
+                    <!-- Buttons will be populated by JS -->
+                </div>
+            </div>
+
+            <!-- 底部状态 -->
+            <div class="pt-2 border-t border-pink-700/50">
+                 <p class="text-xs text-gray-400">形态: <span id="current-stage">加载中...</span></p>
+                 <p class="text-xs text-gray-400">扩散: <span id="diffusion-info">1.00</span></p>
+            </div>
+        </aside>
+
+        <!-- 底部状态和控制 -->
+        <div class="w-full flex justify-between items-end">
+             <!-- 状态信息 -->
+            <div class="ui-panel p-3 rounded-lg text-white shadow-xl max-w-[calc(100%-100px)]">
+                 <h1 class="main-title mb-1" id="main-title">3D 粒子系统</h1>
+                <p class="text-sm font-medium" id="status-text">✅ 已启动! 请点击屏幕切换形态 (后台加载手势...)</p>
+                <div class="diagnostic-box">状态: <span id="diag-info">Three.js 引擎加载成功。</span></div>
+            </div>
+            <!-- 全屏按钮 -->
+            <button id="fullscreen-btn" class="ui-panel p-2 rounded-lg bg-pink-600 hover:bg-pink-700 transition shadow-xl w-16 h-10">
+                全屏
+            </button>
+        </div>
+    </div>
+
+
+    <!-- 核心 JavaScript 模块 -->
+    <script type="module">
+        // ----------------------------------------------------
+        // I. 库引入
+        // ----------------------------------------------------
+        import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+        import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+        // MediaPipe Tasks Vision API for gesture recognition
+        import { HandLandmarker, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0';
+
+        // ----------------------------------------------------
+        // II. 全局配置与性能优化变量
+        // ----------------------------------------------------
+        const NUM_PARTICLES = 20000;
+        const PARTICLE_SIZE = 0.05;
+        let currentStage = 0; // 0-5
+        let isMediaPipeReady = false;
+        let isFireworksActive = false;
+        let lastInteractionTime = 0;
+        const COOLDOWN = 1000; 
+        let diffusionFactor = 1.0; // 1.0: fully diffused (Open Hand), 0.1: fully concentrated (Closed Fist)
+
+        const STAGE_NAMES = ["星云 (散开手掌)", "经典爱心", "土星", "立体饱满爱心", "蝴蝶", "生日祝福"];
+        
+        // --- Models List ---
+        const MODELS = {
+            NEBULA: { name: "星云", color: 0xFFFFFF, fn: mapToNebula },
+            CLASSIC_HEART: { name: "经典爱心", color: 0xFF69B4, fn: mapToClassicHeart },
+            SATURN: { name: "土星", color: 0xFFD700, fn: mapToSaturn },
+            SOLID_HEART: { name: "立体爱心", color: 0x8A2BE2, fn: mapToSolidHeart },
+            BUTTERFLY: { name: "蝴蝶", color: 0x40E0D0, fn: mapToButterfly },
+            TEXT: { name: "生日祝福", color: 0xFFFF00, fn: mapToTextBirthday },
+        };
+        const STAGE_KEYS = Object.keys(MODELS);
+
+        // Pre-allocated Three.js objects for performance (CRITICAL)
+        const _color = new THREE.Color();
+        
+        let particlePositions = new Float32Array(NUM_PARTICLES * 3);
+        let targetPositions = new Float32Array(NUM_PARTICLES * 3); // 目标位置
+        let particleColors = new Float32Array(NUM_PARTICLES * 3);
+        let particleGeometry, particleSystem;
+        let renderer, scene, camera, controls;
+        let video, handLandmarker;
+        
+        // DOM elements
+        const statusTextEl = document.getElementById('status-text');
+        const currentStageEl = document.getElementById('current-stage');
+        const mainTitleEl = document.getElementById('main-title');
+        const colorPicker = document.getElementById('color-picker');
+        const colorHexSpan = document.getElementById('color-hex');
+        const diffusionInfoEl = document.getElementById('diffusion-info');
+        const diagInfoEl = document.getElementById('diag-info');
+        const modelSelectDiv = document.getElementById('model-select');
+
+        // Canvas 2D Fireworks (Dual Engine)
+        const canvas2d = document.getElementById('canvas2d');
+        const ctx2d = canvas2d.getContext('2d');
+        let fireworks = [];
+        const FIREWORK_GRAVITY = 0.05;
+        const FIREWORK_FADE = 0.03;
+
+
+        // ----------------------------------------------------
+        // III. Three.js Initialization
+        // ----------------------------------------------------
+        function initThreeJS() {
+            try {
+                if (!window.WebGLRenderingContext) throw new Error("WebGL is not supported");
+
+                const container = document.getElementById('three-canvas');
+                renderer = new THREE.WebGLRenderer({ canvas: container, antialias: true, alpha: true });
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                renderer.setPixelRatio(window.devicePixelRatio);
+                scene = new THREE.Scene();
+
+                camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+                camera.position.set(0, 0, 15);
+
+                scene.add(new THREE.AmbientLight(0x404040));
+                const light = new THREE.PointLight(0xffffff, 200);
+                light.position.set(10, 10, 10);
+                scene.add(light);
+
+                particleGeometry = new THREE.BufferGeometry();
+                particleGeometry.setAttribute('position', new THREE.BufferAttribute(particlePositions, 3));
+                particleGeometry.setAttribute('color', new THREE.BufferAttribute(particleColors, 3));
+
+                const particleMaterial = new THREE.PointsMaterial({
+                    size: PARTICLE_SIZE,
+                    vertexColors: true,
+                    blending: THREE.AdditiveBlending,
+                    transparent: true,
+                    depthWrite: false,
+                    sizeAttenuation: true
+                });
+
+                particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+                scene.add(particleSystem);
+
+                controls = new OrbitControls(camera, renderer.domElement);
+                controls.enableDamping = true;
+                controls.dampingFactor = 0.05;
+                controls.minDistance = 5;
+                controls.maxDistance = 50;
+
+                window.addEventListener('resize', onWindowResize, false);
+
+                // --- 修复: 强制初始化为星云 ---
+                changeStage(0); 
+
+                return true;
+            } catch (error) {
+                diagInfoEl.textContent = `Three.js 错误: ${error.message}`;
+                return false;
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            canvas2d.width = window.innerWidth;
+            canvas2d.height = window.innerHeight;
+        }
+
+        // --- Color Helper ---
+        function updateParticleColors(hexColor) {
+             _color.set(hexColor);
+             for (let i = 0; i < NUM_PARTICLES; i++) {
+                particleColors[i * 3 + 0] = _color.r; 
+                particleColors[i * 3 + 1] = _color.g; 
+                particleColors[i * 3 + 2] = _color.b;
+            }
+            particleGeometry.attributes.color.needsUpdate = true;
+            colorHexSpan.textContent = hexColor.toUpperCase();
+        }
+
+        // ----------------------------------------------------
+        // IV. 粒子形态映射函数 (所有形状逻辑)
+        // ----------------------------------------------------
+        
+        function changeStage(stageIndex) {
+            currentStage = stageIndex;
+            const modelKey = STAGE_KEYS[stageIndex];
+
+            // Update UI and colors based on model's default color
+            updateParticleColors(MODELS[modelKey].color);
+
+            // Execute particle position generation function
+            MODELS[modelKey].fn();
+            
+            isFireworksActive = (modelKey === 'TEXT');
+            
+            // Text stage requires camera lock
+            if (isFireworksActive) {
+                camera.position.set(0, 0, 15);
+                camera.lookAt(0, 0, 0);
+                controls.enabled = false;
+            } else {
+                controls.enabled = true;
+            }
+        }
+
+        /** 0. 星云 (Open Hand) */
+        function mapToNebula() {
+            mainTitleEl.textContent = STAGE_NAMES[0];
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                targetPositions[i3 + 0] = (Math.random() - 0.5) * 40;
+                targetPositions[i3 + 1] = (Math.random() - 0.5) * 40;
+                targetPositions[i3 + 2] = (Math.random() - 0.5) * 40;
+            }
+        }
+
+        /** 1. 经典爱心 (粉) */
+        function mapToClassicHeart() {
+            mainTitleEl.textContent = STAGE_NAMES[1];
+            const scale = 15;
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                const t = 2 * Math.PI * Math.random();
+                const z = (Math.random() - 0.5) * 2; 
+                
+                const x = scale * 0.05 * (16 * Math.sin(t) ** 3);
+                const y = -scale * 0.05 * (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+                
+                targetPositions[i3 + 0] = x;
+                targetPositions[i3 + 1] = y + 2; 
+                targetPositions[i3 + 2] = z;
+            }
+        }
+
+        /** 2. 土星 (金) */
+        function mapToSaturn() {
+            mainTitleEl.textContent = STAGE_NAMES[2];
+            const radius = 3;
+            const ringRadius = 5;
+            const ringThickness = 0.5;
+            
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                
+                if (i < NUM_PARTICLES * 0.8) {
+                    // Sphere
+                    const r = radius * Math.cbrt(Math.random());
+                    const lon = 2 * Math.PI * Math.random();
+                    const lat = Math.acos(2 * Math.random() - 1);
+                    targetPositions[i3 + 0] = r * Math.sin(lat) * Math.cos(lon);
+                    targetPositions[i3 + 1] = r * Math.sin(lat) * Math.sin(lon);
+                    targetPositions[i3 + 2] = r * Math.cos(lat);
+                } else {
+                    // Ring
+                    const theta = 2 * Math.PI * Math.random();
+                    const r = ringRadius * (1 + (Math.random() - 0.5) * 0.1);
+                    const z = (Math.random() - 0.5) * ringThickness;
+                    
+                    targetPositions[i3 + 0] = r * Math.cos(theta);
+                    targetPositions[i3 + 1] = r * Math.sin(theta);
+                    targetPositions[i3 + 2] = z;
+                }
+            }
+        }
+        
+        /** 3. 立体饱满爱心 (隐函数体素填充法) */
+        function mapToSolidHeart() {
+            mainTitleEl.textContent = STAGE_NAMES[3];
+            const boundingSize = 4.5;
+            let count = 0;
+            const maxAttempts = NUM_PARTICLES * 10;
+            let attempts = 0;
+            
+            while (count < NUM_PARTICLES && attempts < maxAttempts) {
+                attempts++;
+                // Sample point in bounding box
+                const x = (Math.random() * boundingSize - boundingSize / 2);
+                const y = (Math.random() * boundingSize * 1.5 - boundingSize / 2 - 1);
+                const z = (Math.random() * boundingSize - boundingSize / 2);
+
+                // Implicit Surface Equation (simplified heart volume)
+                const term1 = (x * x + 2.25 * z * z + y * y - 1);
+                const term2 = x * x * y * y * y;
+                const term3 = 0.1125 * z * z * y * y * y;
+                const heartValue = term1 * term1 * term1 - term2 - term3;
+                
+                // If point is inside the volume (heartValue < 0)
+                if (heartValue < 0) {
+                    const i3 = count * 3;
+                    targetPositions[i3 + 0] = x * 2;
+                    targetPositions[i3 + 1] = y * 2 + 2; 
+                    targetPositions[i3 + 2] = z * 2;
+                    count++;
+                }
+            }
+            
+            // Fill remaining space with center points
+            for (let i = count; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                targetPositions[i3 + 0] = 0;
+                targetPositions[i3 + 1] = 0;
+                targetPositions[i3 + 2] = 0;
+            }
+        }
+        
+        /** 4. 蝴蝶 (蓝青) */
+        function mapToButterfly() {
+            mainTitleEl.textContent = STAGE_NAMES[4];
+            const scale = 15;
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                const t = 20 * Math.PI * (i / NUM_PARTICLES);
+                const p = Math.exp(Math.cos(t)) - 2 * Math.cos(4 * t) + Math.sin(t / 12) ** 5;
+                
+                const x = p * Math.sin(t) * 0.5;
+                const y = p * Math.cos(t) * 0.5;
+                const z = (Math.random() - 0.5) * 1.5;
+                
+                targetPositions[i3 + 0] = x * scale * 0.3;
+                targetPositions[i3 + 1] = y * scale * 0.3 + 5; 
+                targetPositions[i3 + 2] = z;
+            }
+        }
+
+        /** 5. 生日祝福文字 (锁定/烟花) */
+        function mapToTextBirthday() {
+            mainTitleEl.textContent = "HAPPY BIRTHDAY TO D! 🎉";
+            const width = 10, height = 4;
+            for (let i = 0; i < NUM_PARTICLES; i++) {
+                const i3 = i * 3;
+                targetPositions[i3 + 0] = (Math.random() - 0.5) * width;
+                targetPositions[i3 + 1] = (Math.random() - 0.5) * height; 
+                targetPositions[i3 + 2] = (Math.random() - 0.5) * 1;
+            }
+        }
+
+        // ----------------------------------------------------
+        // V. Canvas 2D 烟花系统 (Dual Engine Top Layer)
+        // ----------------------------------------------------
+        
+        class Firework {
+            constructor(x, y) {
+                this.x = x; this.y = y;
+                this.vx = (Math.random() - 0.5) * 4;
+                this.vy = (Math.random() - 1.5) * 4;
+                this.color = `hsl(${Math.random() * 360}, 100%, 70%)`;
+                this.alpha = 1;
+                this.size = Math.random() * 3 + 1;
+                this.gravity = FIREWORK_GRAVITY * Math.random();
+                this.maxLife = Math.random() * 120 + 60;
+                this.life = 0;
+            }
+
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.vy += this.gravity;
+                this.alpha -= FIREWORK_FADE / this.maxLife;
+                this.life++;
+            }
+
+            draw() {
+                ctx2d.fillStyle = this.color;
+                ctx2d.globalAlpha = this.alpha;
+                ctx2d.beginPath();
+                ctx2d.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx2d.fill();
+            }
+        }
+
+        function spawnFireworks() {
+            if (isFireworksActive && fireworks.length < 150) {
+                const centerX = canvas2d.width / 2;
+                const centerY = canvas2d.height / 2;
+                const x = centerX + (Math.random() - 0.5) * 300;
+                const y = centerY + (Math.random() - 0.5) * 300;
+                
+                for (let i = 0; i < 3; i++) {
+                    fireworks.push(new Firework(x, y));
+                }
+            }
+        }
+
+        function animate2D() {
+            // 拖尾效果：使用背景色的半透明填充
+            ctx2d.fillStyle = 'rgba(13, 13, 26, 0.2)'; 
+            ctx2d.fillRect(0, 0, canvas2d.width, canvas2d.height);
+            
+            if (isFireworksActive) {
+                spawnFireworks();
+            }
+
+            for (let i = fireworks.length - 1; i >= 0; i--) {
+                const f = fireworks[i];
+                f.update();
+                f.draw();
+                if (f.alpha <= 0 || f.life > f.maxLife) {
+                    fireworks.splice(i, 1);
+                }
+            }
+            ctx2d.globalAlpha = 1;
+        }
+
+        // ----------------------------------------------------
+        // VI. MediaPipe & Animation Logic
+        // ----------------------------------------------------
+
+        // 切换到下一个形态 (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 0)
+        function cycleStage() {
+            let nextStage = (currentStage + 1) % STAGE_KEYS.length; 
+            changeStage(nextStage);
+        }
+
+        // Touch/Click Fallback
+        window.handleTouchFallback = function() {
+            const now = Date.now();
+            if (now - lastInteractionTime < COOLDOWN) return;
+            
+            if (!isMediaPipeReady) {
+                // If MediaPipe failed to load, use click to cycle shapes
+                cycleStage();
+            } else {
+                // If MediaPipe is ready, click only resets the diffusion
+                diffusionFactor = 1.0;
+                statusTextEl.textContent = "点击: 粒子扩散重置";
+            }
+            lastInteractionTime = now;
+        }
+
+        function handleGestureResults(results) {
+            if (!isMediaPipeReady) return;
+            
+            const now = Date.now();
+            if (results.landmarks && results.landmarks.length > 0) {
+                const landmarks = results.landmarks[0];
+                
+                const tip_4 = landmarks[4];
+                const tip_8 = landmarks[8];
+                const base_0 = landmarks[0];
+                const dist_tips = Math.sqrt((tip_4.x - tip_8.x) ** 2 + (tip_4.y - tip_8.y) ** 2);
+                const hand_size = Math.sqrt((base_0.x - tip_8.x) ** 2 + (base_0.y - tip_8.y) ** 2);
+                
+                const isClosedFist = dist_tips < hand_size * 0.15;
+                const isOpenHand = dist_tips > hand_size * 0.45;
+                
+                if (isClosedFist) {
+                    // Contraction: decrease diffusion, cycle stage if fully contracted
+                    if (diffusionFactor <= 0.15 && (now - lastInteractionTime > COOLDOWN)) {
+                         cycleStage(); // Trigger next stage
+                         diffusionFactor = 1.0; // Reset after cycle
+                    } else {
+                        diffusionFactor = Math.max(0.1, diffusionFactor - 0.05); //收缩
+                        statusTextEl.textContent = "手势: 握紧拳头 (收缩中)";
+                    }
+                } else if (isOpenHand) {
+                    // Diffusion: increase diffusion
+                    diffusionFactor = Math.min(1.0, diffusionFactor + 0.05); //扩散
+                    statusTextEl.textContent = "手势: 摊开手掌 (扩散中)";
+                } else {
+                    statusTextEl.textContent = "手势: 保持稳定";
+                    diffusionFactor = THREE.MathUtils.lerp(diffusionFactor, 0.5, 0.02);
+                }
+            } else {
+                statusTextEl.textContent = "手势: 等待手部...";
+                diffusionFactor = THREE.MathUtils.lerp(diffusionFactor, 1.0, 0.01);
+            }
+            diffusionInfoEl.textContent = diffusionFactor.toFixed(2);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (particleSystem) {
+                const positions = particleGeometry.attributes.position.array;
+                const targets = targetPositions;
+                
+                // --- Core Particle Update ---
+                for (let i = 0; i < NUM_PARTICLES; i++) {
+                    const i3 = i * 3;
+                    
+                    // Simple linear interpolation towards the scaled target position
+                    positions[i3 + 0] = THREE.MathUtils.lerp(positions[i3 + 0], targets[i3 + 0] * diffusionFactor, 0.1);
+                    positions[i3 + 1] = THREE.MathUtils.lerp(positions[i3 + 1], targets[i3 + 1] * diffusionFactor, 0.1);
+                    positions[i3 + 2] = THREE.MathUtils.lerp(positions[i3 + 2], targets[i3 + 2] * diffusionFactor, 0.1);
+                }
+                particleGeometry.attributes.position.needsUpdate = true;
+                
+                // --- Rotation ---
+                if (!isFireworksActive) {
+                    particleSystem.rotation.y += 0.003;
+                    controls.update();
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+        
+        // ----------------------------------------------------
+        // VII. UI & Initialization
+        // ----------------------------------------------------
+
+        function setupUI() {
+            // Model Selection Buttons
+            STAGE_KEYS.forEach((key, index) => {
+                const btn = document.createElement('button');
+                btn.className = 'w-full px-3 py-2 bg-pink-700/50 hover:bg-pink-600/70 rounded-lg text-sm transition font-semibold';
+                btn.textContent = MODELS[key].name;
+                btn.onclick = () => changeStage(index);
+                modelSelectDiv.appendChild(btn);
+            });
+            
+            // Color Picker Event
+            colorPicker.oninput = (e) => updateParticleColors(e.target.value);
+            
+            // Fullscreen Button
+            document.getElementById('fullscreen-btn').onclick = () => {
+                if (!document.fullscreenElement) {
+                    document.documentElement.requestFullscreen();
+                } else {
+                    document.exitFullscreen();
+                }
+            };
+        }
+
+        async function initMediaPipe() {
+            diagInfoEl.textContent = "MediaPipe: 正在请求摄像头权限...";
+            
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+            } catch (e) {
+                diagInfoEl.textContent = `MediaPipe: 摄像头被拒绝或不存在。`;
+                statusTextEl.textContent = "❌ 摄像头失败。请使用点击/触摸控制。";
+                return;
+            }
+
+            video = document.createElement('video');
+            video.autoplay = true;
+            video.srcObject = stream;
+            video.style.display = 'none'; 
+            document.body.appendChild(video);
+            
+            diagInfoEl.textContent = "MediaPipe: 摄像头已连接，加载 AI 模型...";
+
+            try {
+                const filesetResolver = await FilesetResolver.forVisionTasks(
+                    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm'
+                );
+
+                handLandmarker = await HandLandmarker.create(filesetResolver, {
+                    baseOptions: {
+                        modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/gesture_recognizer/float16/1/gesture_recognizer.task`,
+                        delegate: 'GPU'
+                    },
+                    runningMode: 'VIDEO',
+                    numHands: 1
+                });
+                
+                video.onloadeddata = () => {
+                    video.play();
+                    requestAnimationFrame(detectHandLoop); 
+                    isMediaPipeReady = true;
+                    statusTextEl.textContent = "🖐️ 手势控制已接管。尝试握拳和摊开手掌。";
+                    diagInfoEl.textContent = "MediaPipe: 成功接管控制权。";
+                };
+
+            } catch (error) {
+                diagInfoEl.textContent = `MediaPipe: 模型加载失败 (${error.message}).`;
+                statusTextEl.textContent = "❌ 模型加载失败。请使用点击/触摸控制。";
+                stream.getTracks().forEach(track => track.stop()); // Stop video stream
+            }
+        }
+
+        let lastVideoTime = -1;
+        function detectHandLoop() {
+            if (isMediaPipeReady && video.currentTime !== lastVideoTime && handLandmarker) {
+                const result = handLandmarker.detectForVideo(video, performance.now());
+                handleGestureResults(result);
+                lastVideoTime = video.currentTime;
+            }
+            requestAnimationFrame(detectHandLoop);
+        }
+
+        // --- Main Startup ---
+        window.onload = async () => {
+            if (initThreeJS()) {
+                setupUI();
+                animate();
+                
+                // 启动 2D 烟花动画
+                const loop2D = () => { animate2D(); setTimeout(loop2D, 1000 / 60); };
+                loop2D();
+
+                // 立即启动 MediaPipe 尝试接管控制权 (后台运行，不阻碍动画)
+                await initMediaPipe();
+            } 
+            // 如果 Three.js 失败，UI 会在 initThreeJS 中更新错误信息。
+        };
+    </script>
+</body>
+</html>
+
